@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LTW Scoring · Simulateur de frais</title>
+<style>
+:root { --ink:#121210; --paper:#f3f2ed; --red:#f14930; --line:#cfcec8; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px Arial,sans-serif }
+header { background:var(--ink); color:var(--paper); border-bottom:4px solid var(--red) }
+.wrap { width:min(820px,calc(100% - 32px)); margin:auto; padding:24px 0 }
+.logo { font:bold italic 28px "Arial Black",Arial,sans-serif }
+.logo span { color:var(--red) }
+h1,h2 { text-transform:uppercase }
+h1 { margin:14px 0 0; font-size:clamp(28px,6vw,52px); letter-spacing:-.05em }
+fieldset { border:0; margin:0 0 20px; padding:0 }
+legend { margin-bottom:8px; font:bold 12px monospace; text-transform:uppercase }
+.switch,.grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+.grid { gap:16px }
+.switch label { position:relative }
+.switch input { position:absolute; width:1px; height:1px; opacity:0 }
+.switch span { display:grid; place-items:center; min-height:46px; padding:8px; border:1px solid var(--ink); text-align:center; cursor:pointer }
+.switch input:checked + span { background:var(--ink); color:var(--paper); box-shadow:inset 0 -3px var(--red) }
+.switch input:focus-visible + span { outline:2px solid var(--red); outline-offset:-5px }
+.grid label { display:grid; align-content:space-between; gap:7px; font:bold 12px monospace; text-transform:uppercase }
+input[type=number] { width:100%; min-width:0; min-height:44px; padding:10px; border:1px solid #afaea7; border-radius:0; font:16px Arial,sans-serif }
+#headline { background:var(--ink); color:var(--paper); border-top:3px solid var(--red); padding:16px; font:bold clamp(28px,6vw,52px) Arial,sans-serif }
+table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums }
+th,td { padding:10px 6px; border-bottom:1px solid var(--line); text-align:right }
+th:first-child { text-align:left }
+thead { background:var(--ink); color:var(--paper) }
+.note { color:#54534d; font-size:13px; line-height:1.5 }
+@media(max-width:420px) { table { font-size:13px } }
+</style>
+</head>
+<body>
+<header><div class="wrap"><div class="logo">LTW<span>/</span></div><h1>Calculateur de frais</h1></div></header>
+<main class="wrap">
+<form id="settings">
+  <fieldset><legend>Montant de départ</legend><div class="switch">
+    <label><input type="radio" name="mode" value="net" checked><span>Net organisateur</span></label>
+    <label><input type="radio" name="mode" value="gross"><span>Prix final</span></label>
+  </div></fieldset>
+  <div class="grid">
+    <label><span id="amountLabel">Net organisateur par paiement (€)</span><input id="amount" type="number" min="0" step="0.01" value="185" required></label>
+    <label>Nombre de paiements<input id="count" type="number" min="1" max="1000000" step="1" value="1" required></label>
+    <label>Frais Stripe (%)<input id="stripeRate" type="number" min="0" max="99" step="0.01" value="1.5" required></label>
+    <label>Stripe fixe (€)<input id="stripeFixed" type="number" min="0" step="0.01" value="0.25" required></label>
+    <label>Commission LTW (%)<input id="ltwRate" type="number" min="0" max="100" step="0.01" value="3.5" required></label>
+    <label>LTW fixe (€)<input id="ltwFixed" type="number" min="0" step="0.01" value="1.50" required></label>
+  </div>
+</form>
+<section id="result" aria-live="polite"></section>
+<p class="note">Stripe est calculé sur le prix payé. La commission LTW est calculée sur le net organisateur. En mode prix final, elle utilise le net avant arrondi. Un duo réglé en une fois compte pour un paiement.</p>
+</main>
+<script>
+const field = id => document.getElementById(id);
+const form = field('settings');
+const result = field('result');
+const cents = id => Math.round(field(id).valueAsNumber * 100);
+const euro = new Intl.NumberFormat('fr-FR', {style:'currency', currency:'EUR'});
+const money = value => euro.format(value / 100);
+let previous;
+
+function calculate(amount, mode, stripeRate, stripeFixed, ltwRate, ltwFixed) {
+  const stripeFee = gross => Math.round(gross * stripeRate / 10000) + stripeFixed;
+  if (mode === 'gross') {
+    const stripe = stripeFee(amount);
+    const available = amount - stripe - ltwFixed;
+    if (available < 0) return null;
+    const variable = Math.round(available * ltwRate / (10000 + ltwRate));
+    return {net:available - variable, gross:amount, stripe, ltw:ltwFixed + variable};
+  }
+
+  const ltw = Math.round(amount * ltwRate / 10000) + ltwFixed;
+  const target = amount + ltw;
+  let gross = Math.floor((target + stripeFixed) / (1 - stripeRate / 10000));
+  while (gross - stripeFee(gross) < target) gross++;
+  while (gross > 0 && gross - 1 - stripeFee(gross - 1) >= target) gross--;
+  return {net:amount, gross, stripe:stripeFee(gross), ltw};
+}
+
+function update(event) {
+  const mode = form.elements.mode.value;
+  const inverse = mode === 'gross';
+  field('amountLabel').textContent = inverse
+    ? 'Prix final par paiement (€)' : 'Net organisateur par paiement (€)';
+  if (event?.target.name === 'mode' && previous) {
+    field('amount').value = (previous[mode] / 100).toFixed(2);
+  }
+
+  previous = null;
+  if (!form.checkValidity()) {
+    result.textContent = 'Vérifie les montants, les taux et le nombre de paiements.';
+    return;
+  }
+
+  const quote = calculate(cents('amount'), mode, cents('stripeRate'),
+    cents('stripeFixed'), cents('ltwRate'), cents('ltwFixed'));
+  if (!quote) {
+    result.textContent = 'Le prix saisi est trop bas pour couvrir les frais.';
+    return;
+  }
+
+  previous = quote;
+  const count = field('count').valueAsNumber;
+  const title = inverse ? 'Net organisateur' : 'Prix final à facturer';
+  const rows = [
+    ['Net organisateur',quote.net], ['Commission LTW',quote.ltw],
+    ['Frais Stripe',quote.stripe], ['Prix final',quote.gross]
+  ];
+  result.innerHTML = '<h2>' + title + '</h2><p id="headline">'
+    + money(inverse ? quote.net : quote.gross)
+    + '</p><table><thead><tr><th>Répartition</th><th>Par paiement</th><th>Événement</th></tr></thead><tbody>'
+    + rows.map(([label,value]) => '<tr><th scope="row">' + label + '</th><td>'
+      + money(value) + '</td><td>' + money(value * count) + '</td></tr>').join('')
+    + '</tbody></table>';
+}
+
+form.addEventListener('input', update);
+form.addEventListener('submit', event => event.preventDefault());
+update();
+</script>
+</body>
+</html>
